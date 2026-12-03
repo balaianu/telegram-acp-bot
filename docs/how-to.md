@@ -60,6 +60,28 @@ When you tap a button, the bot calls ACP `session/load` and switches the active 
 
 If your agent does not support ACP `session/list`, `/resume` will report it.
 
+### Joining a session that is open elsewhere
+
+`/join` accepts the same arguments and picker as `/resume`, but the intent is different: use it
+to attach the chat to a session you expect to be *active in another client* (for example a
+terminal or editor front-end sharing the same agent data directory), while `/resume` is for
+reviving sessions that are no longer open anywhere.
+
+```text
+/join 0
+```
+
+Mechanically both commands run the same ACP `session/list` + `session/load` flow; whether a
+second client can attach to a live session depends on the agent, not on the bot.
+
+The difference is in what happens after the load. Agents replay the session history as ordinary
+activity updates, so joining a long session would otherwise flood the chat with hundreds of
+stale events. After a successful `/join` the bot enters a short **catch-up window**: replayed
+activity is counted instead of rendered, and once the stream goes quiet (or a hard cap is
+reached) the bot posts a single summary — `Caught up on session history (N events skipped)` —
+and renders everything live from there. `/stop`, `/clear`, `/new` or a plain `/resume` cancel
+the window early.
+
 ## 4. Inspect current session
 
 ```text
@@ -492,6 +514,7 @@ neither ever naming the other.
 - The first prompt creates a session implicitly when none is active (including after `/restart`).
 - `/new` replaces the active session for that chat and is intended for explicitly switching to another workspace/session.
 - `/resume` is ACP-native (`session/list` + `session/load`) and depends on agent capabilities.
+- `/join` shares the `/resume` mechanics but suppresses the history-replay burst afterwards; see {ref}`how-to`.
 - `/mode` is stored per Telegram chat, so different chats can use different activity modes.
 - `/cmds` shows the slash commands the agent advertised for the current session as tap-to-run buttons; see the how-to
   section above.
