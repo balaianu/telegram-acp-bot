@@ -21,25 +21,22 @@ from acp import (
     PROTOCOL_VERSION,
     Agent,
     RequestError,
-    embedded_blob_resource,
-    image_block,
-    resource_block,
     run_agent,
-    start_tool_call,
-    update_agent_message,
-    update_agent_message_text,
-    update_tool_call,
 )
 from acp.interfaces import Client
 from acp.schema import (
     AcpMcpServer,
     AgentCapabilities,
+    AgentMessageChunk,
     AudioContentBlock,
+    BlobResourceContents,
     EmbeddedResourceContentBlock,
     HttpMcpServer,
     ImageContentBlock,
     Implementation,
     InitializeResponse,
+    InitialSessionConfigOption1,
+    InitialSessionConfigOption2,
     ListSessionsResponse,
     LoadSessionResponse,
     McpServerStdio,
@@ -51,11 +48,62 @@ from acp.schema import (
     SessionListCapabilities,
     SessionResumeCapabilities,
     SseMcpServer,
+    SystemPrompt,
     TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
+    ToolCallStatus,
     ToolKind,
 )
 from demo_scenario import AgentRoute, DemoScenario, ScenarioAsset, load_demo_scenario  # ty: ignore[unresolved-import]
 from dotenv import load_dotenv
+
+
+def text_block(text: str) -> TextContentBlock:
+    """Construct a text content block (compatibility helper: `acp` 1.1 removed the top-level constructors)."""
+    return TextContentBlock(text=text)
+
+
+def image_block(data: str, mime_type: str) -> ImageContentBlock:
+    """Construct an image content block from base64 data."""
+    return ImageContentBlock(data=data, mime_type=mime_type)
+
+
+def embedded_blob_resource(uri: str, blob: str, mime_type: str) -> BlobResourceContents:
+    """Construct embedded blob resource contents."""
+    return BlobResourceContents(blob=blob, mime_type=mime_type, uri=uri)
+
+
+def resource_block(resource: BlobResourceContents) -> EmbeddedResourceContentBlock:
+    """Wrap blob resource contents in a content block."""
+    return EmbeddedResourceContentBlock(resource=resource)
+
+
+def start_tool_call(tool_call_id: str, title: str, kind: ToolKind) -> ToolCallStart:
+    """Construct a tool-call-start session update."""
+    return ToolCallStart(tool_call_id=tool_call_id, title=title, kind=kind, session_update="tool_call")
+
+
+def update_tool_call(tool_call_id: str, status: ToolCallStatus) -> ToolCallProgress:
+    """Construct a tool-call-progress session update."""
+    return ToolCallProgress(tool_call_id=tool_call_id, status=status, session_update="tool_call_update")
+
+
+def update_agent_message(
+    content: TextContentBlock
+    | ImageContentBlock
+    | AudioContentBlock
+    | ResourceContentBlock
+    | EmbeddedResourceContentBlock,
+) -> AgentMessageChunk:
+    """Construct an agent-message-chunk session update wrapping a content block."""
+    return AgentMessageChunk(content=content, session_update="agent_message_chunk")
+
+
+def update_agent_message_text(text: str) -> AgentMessageChunk:
+    """Construct an agent-message-chunk session update wrapping plain text."""
+    return update_agent_message(text_block(text))
+
 
 logger = logging.getLogger(__name__)
 
@@ -114,23 +162,27 @@ class FakeDemoAcpAgent(Agent):
         self,
         cwd: str,
         additional_directories: list[str] | None = None,
-        mcp_servers: list[McpServer] | None = None,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio] | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2] | None = None,
         **kwargs: object,
     ) -> NewSessionResponse:
-        del additional_directories, mcp_servers, kwargs
+        del additional_directories, mcp_servers, system_prompt, config_options, kwargs
         session_id = str(uuid4())
         self._sessions[session_id] = _SessionState(cwd=self._resolved_cwd(cwd), cancel_event=asyncio.Event())
         return NewSessionResponse(session_id=session_id)
 
-    async def load_session(
+    async def load_session(  # noqa: PLR0913, PLR0917
         self,
         cwd: str,
         session_id: str,
-        mcp_servers: list[McpServer] | None = None,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio] | None = None,
         additional_directories: list[str] | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2] | None = None,
         **kwargs: object,
     ) -> LoadSessionResponse:
-        del mcp_servers, additional_directories, kwargs
+        del mcp_servers, additional_directories, system_prompt, kwargs
         self._sessions[session_id] = _SessionState(cwd=self._resolved_cwd(cwd), cancel_event=asyncio.Event())
         return LoadSessionResponse()
 
@@ -138,9 +190,10 @@ class FakeDemoAcpAgent(Agent):
         self,
         cwd: str | None = None,
         cursor: str | None = None,
+        archived: str | None = None,
         **kwargs: object,
     ) -> ListSessionsResponse:
-        del cursor, kwargs
+        del cursor, archived, kwargs
         now_iso = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         base_cwd = self._resolved_cwd(cwd) if cwd else self._resolved_cwd(str(Path.cwd()))
         sessions = [
@@ -222,27 +275,74 @@ class FakeDemoAcpAgent(Agent):
         await self._flush_notifications()
         return PromptResponse(stop_reason=STOP_REASON_END_TURN)
 
-    async def fork_session(
+    async def fork_session(  # noqa: PLR0913, PLR0917
         self,
         session_id: str,
         cwd: str,
+        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
-        mcp_servers: list[McpServer] | None = None,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio] | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2] | None = None,
         **kwargs: object,
     ) -> Never:
-        del cwd, session_id, additional_directories, mcp_servers, kwargs
+        del cwd, session_id, cursor_id, additional_directories, mcp_servers, system_prompt, config_options, kwargs
         raise RequestError.method_not_found("session/fork")
 
-    async def resume_session(
+    async def resume_session(  # noqa: PLR0913, PLR0917
         self,
         session_id: str,
         cwd: str,
         additional_directories: list[str] | None = None,
-        mcp_servers: list[McpServer] | None = None,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio] | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[InitialSessionConfigOption1 | InitialSessionConfigOption2] | None = None,
         **kwargs: object,
     ) -> Never:
-        del cwd, session_id, additional_directories, mcp_servers, kwargs
+        del cwd, session_id, additional_directories, mcp_servers, system_prompt, config_options, kwargs
         raise RequestError.method_not_found("session/resume")
+
+    async def delete_session(self, session_id: str, **kwargs: object) -> Never:
+        del session_id, kwargs
+        raise RequestError.method_not_found("session/delete")
+
+    async def archive_session(self, session_id: str, **kwargs: object) -> Never:
+        del session_id, kwargs
+        raise RequestError.method_not_found("session/archive")
+
+    async def unarchive_session(self, session_id: str, **kwargs: object) -> Never:
+        del session_id, kwargs
+        raise RequestError.method_not_found("session/unarchive")
+
+    async def close_session(self, session_id: str, **kwargs: object) -> Never:
+        del session_id, kwargs
+        raise RequestError.method_not_found("session/close")
+
+    async def session_status(self, session_id: str, **kwargs: object) -> Never:
+        del session_id, kwargs
+        raise RequestError.method_not_found("session/status")
+
+    async def session_options(
+        self, cwd: str, additional_directories: list[str] | None = None, session_id: str | None = None, **kwargs: object
+    ) -> Never:
+        del cwd, additional_directories, session_id, kwargs
+        raise RequestError.method_not_found("session/options")
+
+    async def set_session_title(self, session_id: str, title: str, **kwargs: object) -> Never:
+        del session_id, title, kwargs
+        raise RequestError.method_not_found("session/set_title")
+
+    async def auth_status(self, **kwargs: object) -> Never:
+        del kwargs
+        raise RequestError.method_not_found("auth/status")
+
+    async def list_providers(self, **kwargs: object) -> Never:
+        del kwargs
+        raise RequestError.method_not_found("auth/list_providers")
+
+    async def logout(self, **kwargs: object) -> Never:
+        del kwargs
+        raise RequestError.method_not_found("auth/logout")
 
     async def cancel(self, session_id: str, **kwargs: object) -> None:
         del kwargs
