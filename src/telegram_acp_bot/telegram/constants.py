@@ -4,12 +4,14 @@ from __future__ import annotations
 
 PERMISSION_CALLBACK_PREFIX = "perm"
 RESUME_CALLBACK_PREFIX = "resume"
+JOIN_CALLBACK_PREFIX = "join"
 BUSY_CALLBACK_PREFIX = "busy"
 SCHEDULED_CALLBACK_PREFIX = "scheduled"
 AGENT_COMMAND_CALLBACK_PREFIX = "cmd"
 ELICITATION_CALLBACK_PREFIX = "ask"
 PERMISSION_CALLBACK_PARTS = 3
 RESUME_CALLBACK_PARTS = 2
+JOIN_CALLBACK_PARTS = 2
 BUSY_CALLBACK_PARTS = 2
 SCHEDULED_CALLBACK_PARTS = 3
 AGENT_COMMAND_CALLBACK_PARTS = 2
@@ -23,6 +25,11 @@ GROUP_BUDGET_HOLD_TEXT = "⏸️ Pausing the bot-to-bot exchange here — a huma
 MAX_RESUME_ARGS = 1
 MAX_RESTART_ARGS = 2
 RESUME_KEYBOARD_MAX_ROWS = 10
+# History-replay suppression after /join: replayed events stream as ordinary session updates,
+# so a freshly joined chat stays quiet in Telegram until the replay burst is over.
+JOIN_CATCHUP_QUIET_SECONDS = 4.0
+JOIN_CATCHUP_HARD_CAP_SECONDS = 90.0
+JOIN_CATCHUP_POLL_SECONDS = 0.5
 SCHEDULED_KEYBOARD_MAX_ROWS = 10
 RESTART_EXIT_CODE = 75
 TELEGRAM_MAX_UTF16_MESSAGE_LENGTH = 4096
@@ -31,6 +38,7 @@ BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("start", "Start or resume in the default workspace"),
     ("new", "Create a new agent session [workspace]"),
     ("resume", "Resume a previous session [N|workspace]"),
+    ("join", "Join a session open elsewhere [N|workspace]"),
     ("schedule", "Schedule a prompt for later [time prompt]"),
     ("scheduled", "List and cancel scheduled follow-ups"),
     ("mode", "Show or set activity mode [normal|compact|verbose]"),

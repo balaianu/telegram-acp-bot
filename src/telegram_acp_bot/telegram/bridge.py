@@ -6,8 +6,10 @@ import asyncio
 import base64
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -105,6 +107,10 @@ from telegram_acp_bot.telegram.constants import (
     ELICITATION_SUBMIT_TOKEN,
     GROUP_BOT_TURN_BUDGET,
     GROUP_BUDGET_HOLD_TEXT,
+    JOIN_CALLBACK_PREFIX,
+    JOIN_CATCHUP_HARD_CAP_SECONDS,
+    JOIN_CATCHUP_POLL_SECONDS,
+    JOIN_CATCHUP_QUIET_SECONDS,
     KIND_LABELS,
     MAX_RESTART_ARGS,
     MAX_RESUME_ARGS,
@@ -295,6 +301,19 @@ _AGENT_COMMAND = _AgentCommandMessage()
 _BotCommandHandler = Callable[[Update, ContextTypes.DEFAULT_TYPE], Awaitable[None]]
 
 
+@dataclass
+class _JoinCatchup:
+    """History-replay suppression state for one chat after `/join`.
+
+    See also `{py:meth}`telegram_acp_bot.telegram.bridge.TelegramBridge._start_join_catchup`.
+    """
+
+    started_at: float
+    last_event_at: float
+    suppressed: int = 0
+    task: asyncio.Task[None] | None = None
+
+
 class TelegramBridge:
     """Telegram command and message handlers for the MVP bot."""
 
@@ -335,6 +354,8 @@ class TelegramBridge:
         # Background task that paints the current label onto the single status message per chat.
         self._compact_status_tasks: dict[int, asyncio.Task[None]] = {}
         self._suppressed_activity_chats: set[int] = set()
+        self._pending_join_choices_by_chat: dict[int, tuple[ResumableSession, ...]] = {}
+        self._join_catchup_by_chat: dict[int, _JoinCatchup] = {}
         # Answers one bot drew out of another since a human last spoke in that chat, so a group of
         # bots cannot keep each other busy for ever. See {py:meth}`_reserve_bot_turn`.
         self._bot_turns_by_chat: dict[int, int] = {}
@@ -373,6 +394,7 @@ class TelegramBridge:
             ("help", self.help),
             ("new", self.new_session),
             ("resume", self.resume_session),
+            ("join", self.join_session),
             ("schedule", self.schedule_prompt),
             ("scheduled", self.scheduled),
             ("mode", self.mode),
@@ -387,6 +409,7 @@ class TelegramBridge:
             app.add_handler(CommandHandler(name, callback))
         app.add_handler(CallbackQueryHandler(self.on_permission_callback, pattern=r"^perm\|"))
         app.add_handler(CallbackQueryHandler(self.on_resume_callback, pattern=r"^resume\|"))
+        app.add_handler(CallbackQueryHandler(self.on_join_callback, pattern=r"^join\|"))
         app.add_handler(CallbackQueryHandler(self.on_scheduled_callback, pattern=r"^scheduled\|"))
         app.add_handler(CallbackQueryHandler(self.on_busy_callback, pattern=r"^busy\|"))
         app.add_handler(CallbackQueryHandler(self.on_agent_command_callback, pattern=r"^cmd\|"))
@@ -417,7 +440,8 @@ class TelegramBridge:
             return
         await self._reply(
             update,
-            f"{self._help_header()}Commands: /new [workspace], /resume [N|workspace], /schedule <time> <prompt>, "
+            f"{self._help_header()}Commands: /new [workspace], /resume [N|workspace], /join [N|workspace], "
+            "/schedule <time> <prompt>, "
             "/scheduled, "
             "/mode [normal|compact|verbose], "
             "/session, /cancel, /stop, /clear, /restart [N [workspace]], /cmds, /help",
@@ -502,6 +526,7 @@ class TelegramBridge:
             return
 
         chat_id = self._chat_id(update)
+        self._cancel_join_catchup(chat_id=chat_id)
         workspace = self._workspace_from_args(self._context_args(context))
         workspace_was_missing = not workspace.exists()
         started = await self._start_session(
@@ -518,14 +543,29 @@ class TelegramBridge:
             response = f"{response}\nCreated workspace: `{active_workspace}`"
         await self._reply(update, response)
 
-    async def resume_session(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:  # noqa: PLR0911
+    async def resume_session(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._load_session_command(update, context, joining=False)
+
+    async def join_session(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Handle `/join` to attach this chat to a session that is open elsewhere.
+
+        Shares the `session/list` + `load_session` mechanics with `/resume`; the difference
+        is intent — joining expects live history replay, so a successful load enters the
+        catch-up suppression window. See `{py:meth}`TelegramBridge._start_join_catchup`.
+        """
+        await self._load_session_command(update, context, joining=True)
+
+    async def _load_session_command(  # noqa: PLR0911
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, *, joining: bool
+    ) -> None:
         if not await self._require_access(update):
             return
 
+        verb = "join" if joining else "resume"
         chat_id = self._chat_id(update)
         parsed_args = self._parse_resume_args(self._context_args(context))
         if parsed_args is None:
-            await self._reply(update, "Usage: /resume, /resume N, or /resume [workspace]")
+            await self._reply(update, f"Usage: /{verb}, /{verb} N, or /{verb} [workspace]")
             return
         try:
             candidates = await self._agent_service.list_resumable_sessions(
@@ -544,26 +584,30 @@ class TelegramBridge:
             return
 
         if parsed_args.workspace is not None:
-            await self._resume_candidate(update=update, chat_id=chat_id, candidate=candidates[0])
+            await self._load_candidate(update=update, chat_id=chat_id, candidate=candidates[0], joining=joining)
             return
 
         if parsed_args.resume_index is not None:
             if parsed_args.resume_index < 0 or parsed_args.resume_index >= len(candidates):
                 await self._reply(
                     update,
-                    f"Invalid resume index `{parsed_args.resume_index}`. Choose 0..{len(candidates) - 1}.",
+                    f"Invalid {verb} index `{parsed_args.resume_index}`. Choose 0..{len(candidates) - 1}.",
                 )
                 return
-            await self._resume_candidate(update=update, chat_id=chat_id, candidate=candidates[parsed_args.resume_index])
+            await self._load_candidate(
+                update=update, chat_id=chat_id, candidate=candidates[parsed_args.resume_index], joining=joining
+            )
             return
 
         if self._app is None:
-            await self._resume_candidate(update=update, chat_id=chat_id, candidate=candidates[0])
+            await self._load_candidate(update=update, chat_id=chat_id, candidate=candidates[0], joining=joining)
             return
 
-        self._pending_resume_choices_by_chat[chat_id] = candidates
-        keyboard = self._resume_keyboard(candidates=candidates)
-        message = "Pick a session to resume:"
+        store = self._pending_join_choices_by_chat if joining else self._pending_resume_choices_by_chat
+        store[chat_id] = candidates
+        prefix = JOIN_CALLBACK_PREFIX if joining else RESUME_CALLBACK_PREFIX
+        keyboard = self._resume_keyboard(candidates=candidates, prefix=prefix)
+        message = f"Pick a session to {verb}:"
         await self._app.bot.send_message(
             chat_id=chat_id,
             text=message,
@@ -752,7 +796,9 @@ class TelegramBridge:
         if not await self._require_access(update):
             return
 
-        stopped = await self._agent_service.stop(chat_id=self._chat_id(update))
+        chat_id = self._chat_id(update)
+        self._cancel_join_catchup(chat_id=chat_id)
+        stopped = await self._agent_service.stop(chat_id=chat_id)
         if stopped:
             await self._reply(update, "Stopped current session.")
             return
@@ -763,7 +809,9 @@ class TelegramBridge:
         if not await self._require_access(update):
             return
 
-        cleared = await self._agent_service.clear(chat_id=self._chat_id(update))
+        chat_id = self._chat_id(update)
+        self._cancel_join_catchup(chat_id=chat_id)
+        cleared = await self._agent_service.clear(chat_id=chat_id)
         if cleared:
             await self._reply(update, "Cleared current session.")
             return
@@ -1161,6 +1209,11 @@ class TelegramBridge:
     async def on_activity_event(self, chat_id: int, block: AgentActivityBlock) -> None:
         if self._app is None:
             return
+        catchup = self._join_catchup_by_chat.get(chat_id)
+        if catchup is not None:
+            catchup.suppressed += 1
+            catchup.last_event_at = time.monotonic()
+            return
         if chat_id in self._suppressed_activity_chats:
             return
         await self._activity_handler(chat_id=chat_id).on_activity_event(chat_id=chat_id, block=block)
@@ -1237,18 +1290,29 @@ class TelegramBridge:
             await query.answer("Permission action failed.")
 
     async def on_resume_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._on_session_pick_callback(update, context, joining=False)
+
+    async def on_join_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._on_session_pick_callback(update, context, joining=True)
+
+    async def _on_session_pick_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, *, joining: bool
+    ) -> None:
         del context
+        verb = "join" if joining else "resume"
         query = update.callback_query
         if query is None:
             return
         if not await self._require_access(update):
             await query.answer("Access denied.")
             return
-        selection = await self._resolve_resume_selection(update=update, query=query)
+        selection = await self._resolve_resume_selection(update=update, query=query, joining=joining)
         if selection is None:
             return
         chat_id, candidate = selection
 
+        if not joining:
+            self._cancel_join_catchup(chat_id=chat_id)
         try:
             with bind_log_context(chat_id=chat_id, session_id=candidate.session_id):
                 session_id = await self._agent_service.load_session(
@@ -1259,23 +1323,29 @@ class TelegramBridge:
         except Exception as exc:
             with bind_log_context(chat_id=chat_id, session_id=candidate.session_id):
                 logger.exception(
-                    "Resume failed for chat_id=%s session_id=%s workspace=%s",
+                    "%s failed for chat_id=%s session_id=%s workspace=%s",
+                    verb.capitalize(),
                     chat_id,
                     candidate.session_id,
                     candidate.workspace,
                 )
-            await query.answer("Failed to resume.")
-            await self._reply(update, f"Failed to resume session `{candidate.session_id}`: {exc}")
+            await query.answer(f"Failed to {verb}.")
+            await self._reply(update, f"Failed to {verb} session `{candidate.session_id}`: {exc}")
             return
 
-        await query.answer("Session resumed.")
-        selected_message = f"Resumed session: {session_id}\nWorkspace: {candidate.workspace}\nTitle: {candidate.title}"
+        if joining:
+            self._start_join_catchup(chat_id=chat_id)
+        await query.answer("Session joined." if joining else "Session resumed.")
+        action = "Resumed" if not joining else "Joined"
+        selected_message = f"{action} session: {session_id}\nWorkspace: {candidate.workspace}\nTitle: {candidate.title}"
         try:
             await query.edit_message_text(selected_message)
         except TelegramError:
             await query.edit_message_reply_markup(reply_markup=None)
-        self._pending_resume_choices_by_chat.pop(chat_id, None)
-        await self._reply(update, f"Session resumed: `{session_id}` in `{candidate.workspace}`")
+        store = self._pending_join_choices_by_chat if joining else self._pending_resume_choices_by_chat
+        store.pop(chat_id, None)
+        label = "Session resumed" if not joining else "Session joined"
+        await self._reply(update, f"{label}: `{session_id}` in `{candidate.workspace}`")
 
     async def on_scheduled_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
@@ -1391,6 +1461,7 @@ class TelegramBridge:
         *,
         update: Update,
         query: CallbackQuery,
+        joining: bool = False,
     ) -> tuple[int, ResumableSession] | None:
         index = self._resume_index(query.data or "")
         if index is None:
@@ -1402,7 +1473,8 @@ class TelegramBridge:
             await query.answer("Missing chat.")
             return None
 
-        candidates = self._pending_resume_choices_by_chat.get(chat_id)
+        store = self._pending_join_choices_by_chat if joining else self._pending_resume_choices_by_chat
+        candidates = store.get(chat_id)
         if candidates is None:
             await query.answer("Selection expired.")
             return None
@@ -1421,6 +1493,27 @@ class TelegramBridge:
         success_label: str = "Session resumed",
         include_restart_notice: bool = False,
     ) -> bool:
+        return await self._load_candidate(
+            update=update,
+            chat_id=chat_id,
+            candidate=candidate,
+            joining=False,
+            success_label=success_label,
+            include_restart_notice=include_restart_notice,
+        )
+
+    async def _load_candidate(  # noqa: PLR0913
+        self,
+        *,
+        update: Update,
+        chat_id: int,
+        candidate: ResumableSession,
+        joining: bool,
+        success_label: str = "Session resumed",
+        include_restart_notice: bool = False,
+    ) -> bool:
+        if not joining:
+            self._cancel_join_catchup(chat_id=chat_id)
         try:
             session_id = await self._agent_service.load_session(
                 chat_id=chat_id,
@@ -1430,6 +1523,9 @@ class TelegramBridge:
         except Exception as exc:  # noqa: BLE001
             await self._reply(update, f"Failed to resume session `{candidate.session_id}`: {exc}")
             return False
+        if joining:
+            self._start_join_catchup(chat_id=chat_id)
+            success_label = "Session joined"
         response = f"{success_label}: `{session_id}` in `{candidate.workspace}`"
         if include_restart_notice:
             response = f"Restart requested. Re-launching process...\n{response}"
@@ -2111,13 +2207,59 @@ class TelegramBridge:
         rows.append(buttons)
         return InlineKeyboardMarkup(rows)
 
+    def _start_join_catchup(self, *, chat_id: int) -> None:
+        """Enter the post-join catch-up window for one chat.
+
+        `session/load` replays the session history as ordinary activity updates, so a chat
+        that just joined a long session would otherwise flood Telegram with stale events.
+        While the window is open, activity is counted instead of rendered; the watchdog
+        closes the window after the stream goes quiet (or a hard cap) and posts one summary.
+        """
+        self._cancel_join_catchup(chat_id=chat_id)
+        now = time.monotonic()
+        state = _JoinCatchup(started_at=now, last_event_at=now)
+        self._join_catchup_by_chat[chat_id] = state
+        state.task = asyncio.create_task(self._join_catchup_watchdog(chat_id=chat_id))
+
+    def _cancel_join_catchup(self, *, chat_id: int) -> None:
+        state = self._join_catchup_by_chat.pop(chat_id, None)
+        if state is not None and state.task is not None:
+            state.task.cancel()
+
+    async def _join_catchup_watchdog(self, *, chat_id: int) -> None:
+        while True:
+            await asyncio.sleep(JOIN_CATCHUP_POLL_SECONDS)
+            state = self._join_catchup_by_chat.get(chat_id)
+            if state is None:
+                return
+            now = time.monotonic()
+            quiet = now - state.last_event_at >= JOIN_CATCHUP_QUIET_SECONDS
+            expired = now - state.started_at >= JOIN_CATCHUP_HARD_CAP_SECONDS
+            if not quiet and not expired:
+                continue
+            self._join_catchup_by_chat.pop(chat_id, None)
+            await self._send_join_catchup_summary(chat_id=chat_id, suppressed=state.suppressed)
+            return
+
+    async def _send_join_catchup_summary(self, *, chat_id: int, suppressed: int) -> None:
+        if self._app is None:
+            return
+        if suppressed:
+            text = f"📥 Caught up on session history ({suppressed} events skipped) — live from here."
+        else:
+            text = "📥 Joined a quiet session — live from here."
+        with suppress(TelegramError):
+            await self._app.bot.send_message(chat_id=chat_id, text=text)
+
     @staticmethod
-    def _resume_keyboard(*, candidates: tuple[ResumableSession, ...]) -> InlineKeyboardMarkup:
+    def _resume_keyboard(
+        *, candidates: tuple[ResumableSession, ...], prefix: str = RESUME_CALLBACK_PREFIX
+    ) -> InlineKeyboardMarkup:
         rows: list[list[InlineKeyboardButton]] = []
         for index, candidate in enumerate(candidates[:RESUME_KEYBOARD_MAX_ROWS]):
             title = candidate.title.strip() or candidate.session_id
             label = f"{index}. {title}"[:48]
-            callback_data = f"{RESUME_CALLBACK_PREFIX}|{index}"
+            callback_data = f"{prefix}|{index}"
             rows.append([InlineKeyboardButton(text=label, callback_data=callback_data)])
         return InlineKeyboardMarkup(rows)
 
