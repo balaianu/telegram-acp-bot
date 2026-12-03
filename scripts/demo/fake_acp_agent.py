@@ -55,7 +55,7 @@ from acp.schema import (
     ToolCallStatus,
     ToolKind,
 )
-from demo_scenario import AgentRoute, DemoScenario, ScenarioAsset, load_demo_scenario  # ty: ignore[unresolved-import]
+from demo_scenario import AgentRoute, DemoScenario, ScenarioAsset, load_demo_scenario  # ty: ignore[import-not-found]
 from dotenv import load_dotenv
 
 
@@ -344,6 +344,21 @@ class FakeDemoAcpAgent(Agent):
         del kwargs
         raise RequestError.method_not_found("auth/logout")
 
+    async def set_provider(
+        self, provider_id: str, api_type: str, base_url: str, headers: dict[str, str] | None = None, **kwargs: object
+    ) -> Never:
+        del provider_id, api_type, base_url, headers, kwargs
+        raise RequestError.method_not_found("providers/set")
+
+    async def disable_provider(self, provider_id: str, **kwargs: object) -> Never:
+        del provider_id, kwargs
+        raise RequestError.method_not_found("providers/disable")
+
+    async def notify_mcp(
+        self, server_id: str, request_id: str, method: str, params: dict[str, object] | None = None, **kwargs: object
+    ) -> None:
+        del server_id, request_id, method, params, kwargs
+
     async def cancel(self, session_id: str, **kwargs: object) -> None:
         del kwargs
         session = self._sessions.get(session_id)
@@ -514,7 +529,7 @@ async def _main() -> int:
     args = parse_args()
     logging.basicConfig(level=getattr(logging, str(args.log_level).upper(), logging.INFO))
     scenario = load_demo_scenario(args.scenario)
-    agent = FakeDemoAcpAgent(scenario)  # ty: ignore[call-non-callable]
+    agent = FakeDemoAcpAgent(scenario)
     await run_agent(agent, use_unstable_protocol=True)
     return 0
 

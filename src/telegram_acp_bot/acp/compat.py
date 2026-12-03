@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover
 
 
 try:
-    from acp.helpers import update_available_commands  # ty: ignore[unresolved-import]
+    from acp.helpers import update_available_commands  # ty: ignore[import-not-found]
 except ImportError:  # pragma: no cover
     from acp.schema import AvailableCommand, AvailableCommandsUpdate
 

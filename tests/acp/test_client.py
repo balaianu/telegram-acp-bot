@@ -831,7 +831,7 @@ async def test_acp_client_hook_tool_call_leaves_active_tool_block_untouched():
         update=ToolCallStart(
             title="ls",
             tool_call_id="tool-1",
-            kind="exec",
+            kind="execute",
             session_update="tool_call",
         ),
     )

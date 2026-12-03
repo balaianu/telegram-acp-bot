@@ -1,13 +1,9 @@
-"""Compatibility shims for mcp SDK moves.
+"""Compatibility shim for the `FastMCP` import location.
 
-`FastMCP` lived under `mcp.server.fastmcp`, was briefly re-exported as
-`mcp.server.MCPServer`, and moved back when FastMCP merged into the SDK.
-Re-export it here so the codebase tracks any of those releases.
+`FastMCP` lives under `mcp.server.fastmcp` since FastMCP merged into the
+SDK. Re-export it here so the rest of the codebase has a single import site.
 """
 
 __all__ = ["FastMCP"]
 
-try:
-    from mcp.server.fastmcp import FastMCP
-except ImportError:  # pragma: no cover
-    from mcp.server import MCPServer as FastMCP  # ty: ignore[unresolved-import]
+from mcp.server.fastmcp import FastMCP
