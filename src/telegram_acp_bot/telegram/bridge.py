@@ -116,6 +116,8 @@ from telegram_acp_bot.telegram.constants import (
     MAX_RESUME_ARGS,
     PERMISSION_CALLBACK_PARTS,
     PERMISSION_CALLBACK_PREFIX,
+    POOL_WATCHDOG_INTERVAL_SECONDS,
+    POOL_WATCHDOG_STRIKES,
     REPLY_LABEL,
     RESUME_CALLBACK_PARTS,
     RESUME_CALLBACK_PREFIX,
@@ -352,7 +354,11 @@ class TelegramBridge:
         # Text actually shown on the status message per chat, so unchanged labels skip the API call.
         self._compact_status_displayed: dict[int, str] = {}
         # Background task that paints the current label onto the single status message per chat.
+        # Tasks are never cancelled: an in-flight API call would lose its pooled httpx
+        # connection for good. `_stop_compact_status` bumps the epoch instead, and the
+        # loop exits cooperatively at the next boundary.
         self._compact_status_tasks: dict[int, asyncio.Task[None]] = {}
+        self._compact_status_epoch: dict[int, int] = {}
         self._suppressed_activity_chats: set[int] = set()
         self._pending_join_choices_by_chat: dict[int, tuple[ResumableSession, ...]] = {}
         self._join_catchup_by_chat: dict[int, _JoinCatchup] = {}
@@ -367,6 +373,9 @@ class TelegramBridge:
         self._elicitation_selections: dict[str, dict[str, list[int]]] = {}
         # Question message per pending elicitation, so its keyboard can be removed once it stops waiting.
         self._elicitation_messages: dict[str, int | None] = {}
+        # Background probe that restarts the process when the Telegram API pool is
+        # wedged. See `{py:meth}`_pool_watchdog`.
+        self._pool_watchdog_task: asyncio.Task[None] | None = None
         self._status_reactions = StatusReactionSender(config.status_reactions)
         self._activity_handlers: dict[ActivityMode, _ActivityModeHandler] = {
             "normal": _NormalActivityModeHandler(self),
@@ -386,6 +395,47 @@ class TelegramBridge:
     def restart_requested(self) -> bool:
         """Whether a `/restart` already asked this process to exit and re-exec."""
         return self._restart_requested
+
+    async def _pool_watchdog(self) -> None:
+        """Restart the process when the Telegram API connection pool stays wedged.
+
+        Cancelling an in-flight request can strand its pooled connection — the
+        `httpcore` version pinned here never releases it back — so once every
+        connection is stranded each API call fails with "Pool timeout" while
+        update polling, which owns a separate pool, keeps looking healthy. Probing
+        `getMe` turns that silent wedge into the same graceful restart `/restart`
+        performs: the runner sees {py:attr}`restart_requested` and re-execs.
+        """
+        strikes = 0
+        while True:
+            await asyncio.sleep(POOL_WATCHDOG_INTERVAL_SECONDS)
+            app = self._app
+            if app is None or not getattr(app, "running", True):
+                return
+            try:
+                await app.bot.get_me()
+            except TelegramError as exc:
+                if "pool" not in str(exc).lower():
+                    strikes = 0
+                    continue
+            except Exception:  # noqa: BLE001 — the probe survives anything getMe throws
+                strikes = 0
+                continue
+            else:
+                strikes = 0
+                continue
+            strikes += 1
+            logger.warning("Telegram API pool probe timed out (%s/%s)", strikes, POOL_WATCHDOG_STRIKES)
+            if strikes < POOL_WATCHDOG_STRIKES:
+                continue
+            logger.critical(
+                "Telegram API pool unresponsive after %s probes; requesting a process restart",
+                strikes,
+            )
+            self._restart_requested = True
+            if self._stop_request is not None:
+                self._stop_request()
+            strikes = 0
 
     def install(self, app: Application) -> None:
         self._app = app
@@ -418,6 +468,12 @@ class TelegramBridge:
         app.add_handler(
             MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~_AGENT_COMMAND, self.on_message)
         )
+        try:
+            self._pool_watchdog_task = asyncio.get_running_loop().create_task(self._pool_watchdog())
+        except RuntimeError:
+            # `install` also runs in unit tests without a running loop; the watchdog
+            # only matters for a live application.
+            self._pool_watchdog_task = None
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
@@ -1780,9 +1836,11 @@ class TelegramBridge:
         self._compact_status_label.pop(chat_id, None)
 
     def _stop_compact_status(self, chat_id: int) -> None:
-        task = self._compact_status_tasks.pop(chat_id, None)
-        if task is not None:
-            task.cancel()
+        self._compact_status_tasks.pop(chat_id, None)
+        # Bump the epoch instead of cancelling the task: cancelling it while it
+        # awaits `edit_message_text` would strand the pooled httpx connection for
+        # good. The loop notices the stale epoch and exits at the next boundary.
+        self._compact_status_epoch[chat_id] = self._compact_status_epoch.get(chat_id, 0) + 1
         self._compact_status_displayed.pop(chat_id, None)
 
     async def _set_activity_mode(self, *, chat_id: int, mode: ActivityMode) -> None:
@@ -1803,52 +1861,74 @@ class TelegramBridge:
         task = self._compact_status_tasks.get(chat_id)
         if task is not None and not task.done():
             return
-        self._compact_status_tasks[chat_id] = asyncio.create_task(self._refresh_compact_status(chat_id=chat_id))
+        epoch = self._compact_status_epoch.get(chat_id, 0)
+        self._compact_status_tasks[chat_id] = asyncio.create_task(
+            self._refresh_compact_status(chat_id=chat_id, epoch=epoch)
+        )
 
-    async def _refresh_compact_status(self, *, chat_id: int) -> None:
+    async def _refresh_compact_status(self, *, chat_id: int, epoch: int | None = None) -> None:
         """Repaint the compact status message on a Telegram-safe cadence.
 
         Activity events can arrive several times per second, while Telegram allows only about 20
         messages a minute in a group, so each wait period applies at most one edit and a label
         that has not changed is skipped entirely.
+
+        `epoch` is the generation the task was created under; `_stop_compact_status`
+        bumps it to retire the loop cooperatively, since cancelling mid-edit would
+        strand the pooled httpx connection. `None` drives the loop directly (tests).
         """
         app = self._app
         if app is None:
             return
+
+        def stopped() -> bool:
+            return epoch is not None and self._compact_status_epoch.get(chat_id, 0) != epoch
+
         try:
-            while True:
+            while not stopped():
                 await asyncio.sleep(COMPACT_STATUS_TICK_SECONDS)
-                base_text = self._compact_status_label.get(chat_id)
-                message_id = self._compact_status_msg_id.get(chat_id)
-                if base_text is None or message_id is None:
-                    return
-                if base_text == self._compact_status_displayed.get(chat_id):
-                    continue
-                try:
-                    await app.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=base_text)
-                except BadRequest as exc:
-                    logger.warning("Compact status message on chat_id=%s disappeared: %s", chat_id, exc)
-                    self._compact_status_msg_id.pop(chat_id, None)
-                    self._compact_status_displayed.pop(chat_id, None)
-                    return
-                except TelegramError as exc:
-                    logger.warning(
-                        "Compact status edit failed on chat_id=%s message_id=%s: %s",
-                        chat_id,
-                        message_id,
-                        exc,
-                    )
-                else:
-                    self._compact_status_displayed[chat_id] = base_text
-                    logger.info(
-                        "Compact status updated in place on chat_id=%s message_id=%s text=%r",
-                        chat_id,
-                        message_id,
-                        base_text,
-                    )
+                # The stop check and the edit share the per-chat lock with the
+                # callers that stop and repurpose the bubble, so a retiring loop
+                # cannot overwrite a permission prompt already painted on it.
+                lock = self._compact_status_locks.setdefault(chat_id, asyncio.Lock())
+                async with lock:
+                    if stopped() or await self._edit_compact_status(app=app, chat_id=chat_id):
+                        return
         finally:
             if self._compact_status_tasks.get(chat_id) is asyncio.current_task():
                 self._compact_status_tasks.pop(chat_id, None)
+
+    async def _edit_compact_status(self, *, app: Application, chat_id: int) -> bool:
+        """Apply one pending label to the status message; `True` when the loop should end."""
+        base_text = self._compact_status_label.get(chat_id)
+        message_id = self._compact_status_msg_id.get(chat_id)
+        if base_text is None or message_id is None:
+            return True
+        if base_text == self._compact_status_displayed.get(chat_id):
+            return False
+        try:
+            await app.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=base_text)
+        except BadRequest as exc:
+            logger.warning("Compact status message on chat_id=%s disappeared: %s", chat_id, exc)
+            self._compact_status_msg_id.pop(chat_id, None)
+            self._compact_status_displayed.pop(chat_id, None)
+            return True
+        except TelegramError as exc:
+            logger.warning(
+                "Compact status edit failed on chat_id=%s message_id=%s: %s",
+                chat_id,
+                message_id,
+                exc,
+            )
+            return False
+        self._compact_status_displayed[chat_id] = base_text
+        logger.info(
+            "Compact status updated in place on chat_id=%s message_id=%s text=%r",
+            chat_id,
+            message_id,
+            base_text,
+        )
+        return False
 
     async def _start_implicit_session(self, *, update: Update, chat_id: int) -> bool:
         workspace = self._config.default_workspace
@@ -2219,18 +2299,20 @@ class TelegramBridge:
         now = time.monotonic()
         state = _JoinCatchup(started_at=now, last_event_at=now)
         self._join_catchup_by_chat[chat_id] = state
-        state.task = asyncio.create_task(self._join_catchup_watchdog(chat_id=chat_id))
+        state.task = asyncio.create_task(self._join_catchup_watchdog(chat_id=chat_id, state=state))
 
     def _cancel_join_catchup(self, *, chat_id: int) -> None:
-        state = self._join_catchup_by_chat.pop(chat_id, None)
-        if state is not None and state.task is not None:
-            state.task.cancel()
+        # Pop the state without cancelling the task: the watchdog notices on its
+        # next poll and exits by itself, and an in-flight summary send keeps — and
+        # releases — its pooled connection instead of stranding it.
+        self._join_catchup_by_chat.pop(chat_id, None)
 
-    async def _join_catchup_watchdog(self, *, chat_id: int) -> None:
-        while True:
+    async def _join_catchup_watchdog(self, *, chat_id: int, state: _JoinCatchup) -> None:
+        # The loop owns exactly `state`: a replacement state means this task was
+        # superseded, and another watchdog already watches the new window.
+        while self._join_catchup_by_chat.get(chat_id) is state:
             await asyncio.sleep(JOIN_CATCHUP_POLL_SECONDS)
-            state = self._join_catchup_by_chat.get(chat_id)
-            if state is None:
+            if self._join_catchup_by_chat.get(chat_id) is not state:
                 return
             now = time.monotonic()
             quiet = now - state.last_event_at >= JOIN_CATCHUP_QUIET_SECONDS

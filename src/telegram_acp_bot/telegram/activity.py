@@ -177,7 +177,11 @@ class _VerboseActivityModeHandler(_ActivityModeHandler):
         self._locks: dict[int, asyncio.Lock] = {}
         self._messages_by_chat: dict[int, dict[str, _VerboseActivityMessage]] = {}
         self._pending_by_chat: dict[int, dict[str, _QueuedVerboseBlock]] = {}
+        # Flush tasks are never cancelled: an in-flight edit or send would lose its
+        # pooled httpx connection for good. `_cancel_flush_task` bumps the epoch and
+        # the loop exits cooperatively at the next tick boundary.
         self._flush_tasks_by_chat: dict[int, asyncio.Task[None]] = {}
+        self._flush_epochs: dict[int, int] = {}
 
     async def on_activity_event(self, *, chat_id: int, block: AgentActivityBlock) -> None:
         app = self._bridge._app
@@ -266,22 +270,29 @@ class _VerboseActivityModeHandler(_ActivityModeHandler):
             self._cancel_flush_task(chat_id)
 
     def _cancel_flush_task(self, chat_id: int) -> None:
-        task = self._flush_tasks_by_chat.pop(chat_id, None)
-        if task is not None:
-            task.cancel()
+        self._flush_tasks_by_chat.pop(chat_id, None)
+        self._flush_epochs[chat_id] = self._flush_epochs.get(chat_id, 0) + 1
 
     def _ensure_flush_task(self, *, chat_id: int) -> None:
         task = self._flush_tasks_by_chat.get(chat_id)
         if task is not None and not task.done():
             return
-        self._flush_tasks_by_chat[chat_id] = asyncio.create_task(self._run_flush_loop(chat_id=chat_id))
+        epoch = self._flush_epochs.get(chat_id, 0)
+        self._flush_tasks_by_chat[chat_id] = asyncio.create_task(self._run_flush_loop(chat_id=chat_id, epoch=epoch))
 
-    async def _run_flush_loop(self, *, chat_id: int) -> None:
+    async def _run_flush_loop(self, *, chat_id: int, epoch: int) -> None:
+        def stopped() -> bool:
+            return self._flush_epochs.get(chat_id, 0) != epoch
+
         try:
-            while True:
+            while not stopped():
                 await asyncio.sleep(VERBOSE_STREAM_TICK_SECONDS)
+                if stopped():
+                    return
                 lock = self._locks.setdefault(chat_id, asyncio.Lock())
                 async with lock:
+                    if stopped():
+                        return
                     pending = self._pending_by_chat.get(chat_id)
                     if not pending:
                         self._pending_by_chat.pop(chat_id, None)

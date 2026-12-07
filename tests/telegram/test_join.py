@@ -182,6 +182,27 @@ async def test_catchup_watchdog_exits_when_state_gone(monkeypatch: pytest.Monkey
     assert state.task.done()
 
 
+async def test_catchup_watchdog_exits_when_superseded(monkeypatch: pytest.MonkeyPatch):
+    """A replaced catchup window retires the old watchdog instead of running two."""
+    monkeypatch.setattr("telegram_acp_bot.telegram.bridge.JOIN_CATCHUP_POLL_SECONDS", 0.05)
+    service = ResumeService()
+    bridge, _ = make_join_bridge(service)
+
+    bridge._start_join_catchup(chat_id=TEST_CHAT_ID)
+    old_state = bridge._join_catchup_by_chat[TEST_CHAT_ID]
+    await asyncio.sleep(0.02)
+    bridge._start_join_catchup(chat_id=TEST_CHAT_ID)
+    new_state = bridge._join_catchup_by_chat[TEST_CHAT_ID]
+
+    assert new_state is not old_state
+    assert old_state.task is not None
+    await asyncio.wait_for(old_state.task, timeout=1.0)
+    assert old_state.task.done()
+    assert not old_state.task.cancelled()
+    assert new_state.task is not None
+    assert not new_state.task.done()
+
+
 async def test_catchup_summary_without_app_is_a_noop():
     service = ResumeService()
     bridge = TelegramBridge(
