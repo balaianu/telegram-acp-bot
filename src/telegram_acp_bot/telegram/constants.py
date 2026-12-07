@@ -32,6 +32,13 @@ JOIN_CATCHUP_HARD_CAP_SECONDS = 90.0
 JOIN_CATCHUP_POLL_SECONDS = 0.5
 SCHEDULED_KEYBOARD_MAX_ROWS = 10
 RESTART_EXIT_CODE = 75
+# Cancelling an in-flight Telegram API call can strand its pooled httpx connection
+# for good (httpcore keeps it checked out on 1.0.9), and once every connection is
+# stranded each API call fails with "Pool timeout" while update polling — which uses
+# a separate pool — keeps looking healthy. Probing getMe on a cadence turns that
+# silent wedge into the same graceful restart `/restart` performs.
+POOL_WATCHDOG_INTERVAL_SECONDS = 60.0
+POOL_WATCHDOG_STRIKES = 3
 TELEGRAM_MAX_UTF16_MESSAGE_LENGTH = 4096
 TELEGRAM_UNCHANGED_MESSAGE_ERROR = "message is not modified"
 BOT_COMMANDS: tuple[tuple[str, str], ...] = (

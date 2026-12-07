@@ -455,6 +455,9 @@ Two things worth knowing before you rely on it:
   everything back rather than leaving one chat silently unanswered. Use `--only qoder` to run
   one agent while you debug the other.
 - `/restart` re-launches the process, so it restarts every agent, not only the bot you asked.
+- If the Telegram API connection pool wedges — every API call starts failing with
+  `Pool timeout` while update polling looks healthy — the bot detects the wedge on a
+  one-minute probe and re-launches the process by itself, the same way `/restart` does.
 
 ## 15. Follow a group chat
 
